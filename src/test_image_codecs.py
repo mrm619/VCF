@@ -445,6 +445,194 @@ class Deadzone_reconstruction_offset(unittest.TestCase):
                 self.assertNotEqual(p.returncode, 0)
                 self.assertIn("must be in [0, 1)", p.stderr)
 
+class DWT_index_range(unittest.TestCase):
+    '''2D-DWT stores the indexes + 128 as unsigned integers. Before, the
+    indexes smaller than -128 were saturated.'''
+
+    def run_code(self, entropy_codec, code):
+        # In another process, because the modules define their options
+        # when they are imported.
+        import subprocess
+        code = (f"import sys; sys.argv = ['2D-DWT.py', 'encode', '-c', '{entropy_codec}']\n"
+                "import importlib, numpy as np, parser\n"
+                "DWT = importlib.import_module('2D-DWT')\n"
+                "codec = DWT.CoDec(parser.parser.parse_args())\n" + code)
+        p = subprocess.run([sys.executable, "-c", code], cwd=SRC, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+        return p.stdout.splitlines()
+
+    def test_roundtrip(self):
+        '''(range of the indexes, type used in the high-frequency subbands)'''
+        cases = [((-128, 127), "uint8"), ((-128, 300), "uint16"), ((-129, 127), "uint16"),
+                 ((-2000, 2000), "uint16"), ((0, 0), "uint8"), ((-129, -129), "uint16")]
+        code = ("rng = np.random.default_rng(0)\n"
+                f"for (a, b), _ in {cases}:\n"
+                "    k = rng.integers(a, b + 1, size=(18, 22, 3)).astype(np.int32)\n"
+                "    k[0, 0], k[0, 1] = a, b\n"
+                "    for dtype in (np.uint8, np.uint16):\n"
+                "        u = codec.to_unsigned(k, dtype, '')\n"
+                "        y = codec.to_signed(codec.decompress(codec.compress(u).getvalue()))\n"
+                "        print('RESULT', u.dtype, np.array_equal(y, k))\n")
+        expected = [f"RESULT {t} True" for _, dtype in cases for t in (dtype, "uint16")]
+        for entropy_codec in ("TIFF", "PNG", "SCAAC"):
+            with self.subTest(entropy_codec=entropy_codec):
+                lines = [l for l in self.run_code(entropy_codec, code) if l.startswith("RESULT")]
+                self.assertEqual(lines, expected)
+
+    def test_extreme_indexes(self):
+        lines = self.run_code("TIFF",
+            "for k in ([-16384, 32767], [16256, 32767], [16255, 32767], [-20000, 40000]):\n"
+            "    print('RESULT', codec.to_signed(codec.to_unsigned(np.array([k]), np.uint16, '')).tolist())\n")
+        self.assertEqual([l for l in lines if l.startswith("RESULT")],
+                         ["RESULT [[-16384, 32767]]", "RESULT [[16256, 32767]]",
+                          "RESULT [[16255, 32767]]", "RESULT [[-16384, 32767]]"])
+
+    def test_image_with_large_negative_coefficients(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            x = np.zeros((128, 128, 3), np.uint8)
+            x[:, 32:64] = x[:, 96:] = 255 # Vertical bars
+            iio.imwrite(os.path.join(d, "in.png"), x)
+            for cmd in (["encode", "-o", os.path.join(d, "in.png"), "-e", os.path.join(d, "e")],
+                        ["decode", "-e", os.path.join(d, "e"), "-d", os.path.join(d, "y.png")]):
+                p = subprocess.run([sys.executable, "2D-DWT.py", *cmd, "-q", "4", "-j", "separate"], cwd=SRC, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+            y = iio.imread(os.path.join(d, "y.png")).astype(int)
+            # Before, the maximum error was much larger.
+            self.assertLess(np.abs(y - x).max(), 16)
+
+class DWT_single_image(unittest.TestCase):
+    '''-j single stores all the subbands of 2D-DWT in an 8-bit image.'''
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        y, x = np.mgrid[0:75, 0:101]
+        self.img = np.stack((127 + 120*np.sin(x/9), 127 + 120*np.cos(y/7), (2*x + y) % 256), axis=-1).astype(np.uint8)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def path(self, fn):
+        return os.path.join(self.dir.name, fn)
+
+    def run_codec(self, *args, returncode=0):
+        import subprocess
+        p = subprocess.run([sys.executable, "2D-DWT.py", *args], cwd=SRC, capture_output=True, text=True)
+        self.assertEqual(p.returncode, returncode, p.stderr[-2000:])
+        return p.stdout + p.stderr
+
+    def roundtrip(self, img, *args, j="single"):
+        iio.imwrite(self.path("in.png"), img)
+        for fn in os.listdir(self.dir.name):
+            if fn.startswith("e"):
+                os.remove(self.path(fn))
+        self.run_codec("encode", "-o", self.path("in.png"), "-e", self.path("e"), "-j", j, *args)
+        files = sorted(f for f in os.listdir(self.dir.name) if f.startswith("e"))
+        self.run_codec("decode", "-e", self.path("e"), "-d", self.path("y.png"), "-j", j, *args)
+        y = iio.imread(self.path("y.png"))
+        self.assertEqual(y.shape, img.shape)
+        return files, y, np.sqrt(np.mean((y.astype(float) - img)**2))
+
+    def test_sizes_and_levels(self):
+        '''One 8-bit image, with any image size, and almost the
+        quality of -j separate.'''
+        for shape, levels, q in (((64, 96), 5, "4"), ((75, 101), 5, "32"), ((33, 40), 3, "4"), ((75, 101), 1, "1")):
+            img = self.img[:shape[0], :shape[1]]
+            with self.subTest(shape=shape, levels=levels, q=q):
+                files, _, single = self.roundtrip(img, "-l", str(levels), "-q", q)
+                self.assertEqual(files, ["e.tif", "e_shape.bin"])
+                _, _, separate = self.roundtrip(img, "-l", str(levels), "-q", q, j="separate")
+                self.assertLess(single, separate + 2)
+
+    def test_separate_odd_sizes(self):
+        '''-j separate recovers the size of the image. Without
+        _shape.bin (older code-streams) the image is not cropped.'''
+        for shape in ((33, 40), (40, 33), (75, 101)):
+            for args in ((), ("-a", "LloydMax", "-m", "-2048", "-n", "2047")):
+                with self.subTest(shape=shape, args=args):
+                    img = self.img[:shape[0], :shape[1]]
+                    files, y, _ = self.roundtrip(img, "-l", "2", *args, j="separate")
+                    self.assertIn("e_shape.bin", files)
+        os.remove(self.path("e_shape.bin"))
+        self.run_codec("decode", "-e", self.path("e"), "-d", self.path("old.png"), "-j", "separate", "-l", "2", *args)
+        old = iio.imread(self.path("old.png"))
+        self.assertEqual(old.shape, (76, 102, 3))
+        self.assertTrue(np.array_equal(old[:75, :101], y))
+
+    def test_8_bits_and_entropy_codecs(self):
+        '''The entropy codecs are lossless: same reconstruction.'''
+        files, expected, _ = self.roundtrip(self.img, "-q", "8")
+        k = iio.imread(self.path("e.tif"))
+        self.assertEqual((k.dtype, k.shape), (np.uint8, (96, 128, 3)))
+        for codec in ("PNG", "SCAAC", "Huffman", "CBAAC"):
+            with self.subTest(codec=codec):
+                self.assertTrue(np.array_equal(self.roundtrip(self.img, "-q", "8", "-c", codec)[1], expected))
+
+    def test_extreme_images(self):
+        '''The range of the indexes is enough for flat images and for
+        all the color transforms.'''
+        for value, CT in ((0, "YCoCg"), (255, "YCrCb"), (0, "color-DCT"), (255, "no_color_transform")):
+            with self.subTest(value=value, CT=CT):
+                img = np.full((64, 64, 3), value, np.uint8)
+                self.assertLess(self.roundtrip(img, "-t", CT, "-q", "1")[2], 3)
+
+    def test_auto(self):
+        '''The default value of -j: single with deadzone, and separate
+        with the rest of quantizers.'''
+        iio.imwrite(self.path("in.png"), self.img[:64, :96])
+        self.run_codec("encode", "-o", self.path("in.png"), "-e", self.path("e"))
+        self.run_codec("encode", "-o", self.path("in.png"), "-e", self.path("vq"), "-a", "VQ", "-l", "2")
+        self.run_codec("decode", "-e", self.path("e"), "-d", self.path("y.png"))
+        self.run_codec("decode", "-e", self.path("vq"), "-d", self.path("z.png"), "-a", "VQ", "-l", "2")
+        files = os.listdir(self.dir.name)
+        self.assertEqual(sorted(f for f in files if f.startswith("e")), ["e.tif", "e_shape.bin"])
+        self.assertIn("vq_LL_2.tif", files)
+        self.assertNotIn("vq.tif", files)
+
+    def test_other_quantizers_are_an_error(self):
+        iio.imwrite(self.path("in.png"), self.img)
+        log = self.run_codec("encode", "-o", self.path("in.png"), "-e", self.path("e"), "-j", "single", "-a", "VQ", returncode=1)
+        self.assertIn("-j single needs the deadzone quantizer", log)
+
+class Sequence_to_video(unittest.TestCase):
+    '''sequence_to_video.py -r: before, any value was an error (PyAV
+    does not accept a float as the frame rate).'''
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        rng = np.random.default_rng(0)
+        for i in range(4):
+            iio.imwrite(os.path.join(self.dir.name, f"f_{i:04d}.png"), rng.integers(0, 256, (33, 47, 3)).astype(np.uint8))
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def to_video(self, *args):
+        import subprocess
+        out = os.path.join(self.dir.name, "v.mp4")
+        p = subprocess.run([sys.executable, "sequence_to_video.py", "-i", os.path.join(self.dir.name, "f_%04d.png"), "-o", out, *args],
+                           cwd=SRC, capture_output=True, text=True)
+        return p, out
+
+    def test_frame_rates(self):
+        import av
+        from fractions import Fraction
+        for args, fps in (([], 30), (["-r", "10"], 10), (["-r", "29.97"], Fraction(2997, 100)),
+                          (["-r", "30000/1001"], Fraction(30000, 1001)), (["-r", "12.5"], Fraction(25, 2))):
+            with self.subTest(args=args):
+                p, out = self.to_video(*args)
+                self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+                with av.open(out) as c:
+                    self.assertEqual(c.streams.video[0].average_rate, fps)
+                    self.assertEqual(sum(1 for _ in c.decode(video=0)), 4)
+
+    def test_invalid_frame_rates(self):
+        for value in ("0", "-5", "abc", "1/0"):
+            with self.subTest(value=value):
+                p, _ = self.to_video("-r", value)
+                self.assertEqual(p.returncode, 2)
+                self.assertIn("argument -r/--fps", p.stderr)
+
 class Filter_import(unittest.TestCase):
     '''The quantizers import the decoding filter (-f) only when
     decoding. Errors importing it must not be hidden.'''
